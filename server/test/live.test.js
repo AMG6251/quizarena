@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { io } from 'socket.io-client';
+import { MemoryEventLog } from '../src/eventLog.js';
 import { createApp } from '../src/server.js';
 
 let app;
+let log;
 let url;
 const clients = [];
 
 before(async () => {
-  app = createApp({ questionMs: 400 });
+  app = createApp({ log: (log = new MemoryEventLog()), questionMs: 400 });
   await new Promise((resolve) => app.httpServer.listen(0, resolve));
   url = `http://localhost:${app.httpServer.address().port}`;
 });
@@ -115,4 +117,12 @@ test('bad input gets a clear error and does not crash the server', async () => {
   assert.equal((await call(client, 'player:answer', 'junk')).ok, false);
   const health = await fetch(`${url}/health`);
   assert.equal(health.status, 200);
+});
+
+test('a game whose start was lost from the log gives a clear error', async () => {
+  await log.append('LOST22', { type: 'closed', questionNumber: 2 });
+  const client = await connect();
+  const reply = await call(client, 'session:resume', { code: 'LOST22', token: 'anything' });
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /saved data was lost/);
 });

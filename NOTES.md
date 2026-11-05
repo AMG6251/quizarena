@@ -10,8 +10,8 @@ Not part of this project: public deployment and recommender demos. Everything ru
 
 | Stage | What it adds | Status |
 | --- | --- | --- |
-| 1. Core game | Rooms, live scoring and a leaderboard on one server | Built and tested on Linux. Not yet run on a Windows computer. |
-| 2. Scale and recovery | Docker Compose with several servers, an event log, load and crash tests | Not started |
+| 1. Core game | Rooms, live scoring and a leaderboard | Built and tested on Linux. Not yet run on a Windows computer. |
+| 2. Scale and recovery | Several servers, an event log, a load balancer, load and crash tests | Built and tested on Linux. Docker setup written but not yet run. Results in `docs/results.md`. |
 | 3. Security audit | Attack the app, fix what's found, write a short report | Not started |
 | 4. Detection rules | About five rules that catch those attacks in the logs | Not started |
 | 5. AI alert explanations | Summary, severity and suggested fix for each alert | Not started |
@@ -24,12 +24,13 @@ Not part of this project: public deployment and recommender demos. Everything ru
 - Stage 2 event log: Redis Streams rather than a custom-built log.
 - The project lives on the F drive at `F:\QuizArena`.
 
-## Known limits of stage 1
+## Known limits
 
-These are expected for now. Don't describe them as solved.
+These are real and not solved. See `docs/results.md` for the evidence.
 
-- All games live in one server's memory. A restart loses them.
-- A second server couldn't see the first server's games.
-- It has not been load tested or tested on Windows.
-- There is no database, so nothing is saved after a game ends.
+- Redis is a single point of failure. While it's down, no game can move forward.
+- Answers sent while Redis is down aren't queued, and a long outage can use up a question's time.
+- Every server processes every event, so more servers didn't speed up answers in my tests on one machine.
+- It has only been tested on one computer, with no real network between the parts.
+- It has not been tested on Windows or with Docker.
 - It has not had a security audit. For example, nothing limits how often someone can try game codes.

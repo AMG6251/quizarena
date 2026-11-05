@@ -2,7 +2,7 @@
 
 A live quiz game. A host shows questions on a big screen, players answer on their phones, and the leaderboard updates after every question.
 
-This is stage 1: the complete game running on one server.
+It runs either on one server with no setup, or on several servers that share one event log, so a game survives a server crash.
 
 ## Run it
 
@@ -20,11 +20,32 @@ To work on the code, run `npm run dev:server` and `npm run dev:client` in two te
 
 Run the tests with `npm test`.
 
+### Run several servers
+
+You need [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+
+```
+docker compose up --build
+```
+
+This starts three game servers, Redis and a load balancer on http://localhost:3000. To crash a server during a game, run `docker compose kill server1` in another terminal.
+
+### Run the experiments
+
+Start Redis with `docker compose up -d redis`, then:
+
+```
+npm run test:crash
+npm run test:load -- --players=500 --servers=2
+```
+
+`docs/results.md` records the measured results and what they do and don't show.
+
 ## How a game works
 
 1. The host creates a game and gets a six-character code.
 2. Players join with the code and a name.
-3. The host starts the game. Each question stays open for 20 seconds, or until everyone connected has answered.
+3. The host starts the game. Each question stays open for 20 seconds, or until every player has answered.
 4. A correct answer earns 500 points, plus up to 500 more for speed. A wrong answer earns nothing.
 5. The correct answer and leaderboard appear, then the host moves on.
 
@@ -33,16 +54,22 @@ Run the tests with `npm test`.
 | File | What it does |
 | --- | --- |
 | `server/src/game.js` | The rules: joining, timing, scoring, ranking and what each person may see. It has no networking, so it's easy to test. |
-| `server/src/server.js` | Connects browsers to games through Socket.IO, and keeps each game's timer. |
+| `server/src/eventLog.js` | Stores each game as an ordered list of events, in Redis or in memory. |
+| `server/src/server.js` | Connects browsers to games, writes their actions to the log, and applies events as they come back. |
+| `server/src/balancer.js` | A small load balancer that skips servers that have crashed. |
+| `server/tools/` | The load, crash and Redis failure experiments. |
 | `server/src/quizzes.js` | The saved questions. |
-| `server/test/game.test.js` | Tests the rules alone, using a fake clock. |
+| `server/test/game.test.js` | Tests the rules alone. |
 | `server/test/live.test.js` | Tests real connections to a running server. |
+| `server/test/cluster.test.js` | Tests two servers sharing Redis. Skipped unless `REDIS_URL` is set. |
 | `client/src/useGame.js` | Holds the live connection and rejoins after a refresh. |
 | `client/src/App.jsx` | All the screens. |
 
-## Three design decisions to be able to explain
+## Design decisions to be able to explain
 
-- **The server decides everything.** The browser's clock and score are never trusted, so a player can't simply claim more time or points.
+- **Servers share an ordered event log.** A server never changes a game directly. It writes each action to the log, and every server applies the same events in the same order, so they reach the same state.
+- **A crash loses nothing that was accepted.** A server's game state can be rebuilt from the log, so players simply reconnect to another server.
+- **The server decides everything.** The browser's clock and score are never trusted, so a player can't simply claim more time or points. All timing comes from the log's single clock.
 - **The correct answer stays on the server until the question closes.** Players can't find it by reading network traffic. A test checks this.
 - **Each person gets their own view of the game.** A player's secret reconnection token never reaches anyone else.
 

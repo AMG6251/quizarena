@@ -176,7 +176,7 @@ function Host({ state, send, run, alert, leave }) {
       ) : (
         <>
           <Leaderboard rows={state.leaderboard.slice(0, 5)} />
-          <button className="primary" onClick={() => run(() => send('host:next'))}>
+          <button className="primary" onClick={() => run(() => send('host:next', { fromQuestion: state.questionNumber }))}>
             {isLast ? 'Show final leaderboard' : 'Next question'}
           </button>
         </>

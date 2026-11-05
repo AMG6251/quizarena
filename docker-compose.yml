@@ -1,0 +1,47 @@
+# Runs the full system on one computer: three game servers, the event log and a
+# load balancer. Start it with `docker compose up --build`, then open
+# http://localhost:3000. To crash a server: `docker compose kill server1`.
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+
+  server1: &server
+    build: .
+    environment:
+      REDIS_URL: redis://redis:6379
+      SERVER_ID: server1
+    depends_on:
+      - redis
+
+  server2:
+    <<: *server
+    environment:
+      REDIS_URL: redis://redis:6379
+      SERVER_ID: server2
+
+  server3:
+    <<: *server
+    environment:
+      REDIS_URL: redis://redis:6379
+      SERVER_ID: server3
+
+  balancer:
+    build: .
+    command: ["node", "server/src/balancer.js"]
+    environment:
+      PORT: "3000"
+      BACKENDS: server1:3000,server2:3000,server3:3000
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - server1
+      - server2
+      - server3
+
+volumes:
+  redis-data:

@@ -29,7 +29,9 @@ export function useGame() {
   const [resuming, setResuming] = useState(() => Boolean(loadSession()));
 
   useEffect(() => {
-    const socket = io();
+    // WebSocket only: each connection stays on one server, so the load balancer
+    // can send a player to any server without extra session tracking.
+    const socket = io({ transports: ['websocket'] });
     socketRef.current = socket;
 
     socket.on('connect', () => {

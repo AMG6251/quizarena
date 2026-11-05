@@ -1,55 +1,67 @@
-import { randomUUID } from 'node:crypto';
-
-// The rules of one game. This file knows nothing about networking, so it can be
-// tested on its own. The server's clock decides timing and points, never the browser's.
+// The rules of one game. This file knows nothing about networking or storage.
+// Every server replays the same events in the same order through these methods,
+// so they must give the same result everywhere: no random values and no reading
+// the local clock. Each time and ID comes in from the event being applied.
 
 export class GameError extends Error {}
 
 export const MAX_NAME_LENGTH = 20;
+export const LEADERBOARD_SIZE = 10;
+const LOBBY_NAMES_SHOWN = 60;
 const BASE_POINTS = 500;
 const SPEED_POINTS = 500;
 
+export function validateName(rawName) {
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!name) throw new GameError('Enter a name to join.');
+  if (name.length > MAX_NAME_LENGTH) {
+    throw new GameError(`Use a name of ${MAX_NAME_LENGTH} characters or fewer.`);
+  }
+  return name;
+}
+
 export class Game {
-  constructor({ code, quiz, questionMs = 20000, maxPlayers = 200, now = Date.now }) {
+  constructor({ code, quiz, questionMs = 20000, maxPlayers = 2000 }) {
     this.code = code;
     this.quiz = quiz;
     this.questionMs = questionMs;
     this.maxPlayers = maxPlayers;
-    this.now = now;
     this.phase = 'lobby'; // lobby -> question <-> reveal -> finished
     this.questionIndex = -1;
     this.openedAt = null;
     this.closesAt = null;
     this.players = new Map();
+    this.takenNames = new Set();
+    this.answeredThisQuestion = 0;
+    this.ranking = null; // Sorted players, kept until a score changes.
+  }
+
+  get questionNumber() {
+    return this.questionIndex + 1;
   }
 
   get currentQuestion() {
     return this.quiz.questions[this.questionIndex] ?? null;
   }
 
-  addPlayer(rawName) {
+  addPlayer({ id, token, name: rawName }) {
     if (this.phase !== 'lobby') throw new GameError('This game has already started.');
     if (this.players.size >= this.maxPlayers) throw new GameError('This game is full.');
-    const name = typeof rawName === 'string' ? rawName.trim() : '';
-    if (!name) throw new GameError('Enter a name to join.');
-    if (name.length > MAX_NAME_LENGTH) {
-      throw new GameError(`Use a name of ${MAX_NAME_LENGTH} characters or fewer.`);
-    }
-    const taken = [...this.players.values()].some(
-      (player) => player.name.toLowerCase() === name.toLowerCase(),
-    );
-    if (taken) throw new GameError('That name is taken in this game. Choose another.');
+    const name = validateName(rawName);
+    const nameKey = name.toLowerCase();
+    if (this.takenNames.has(nameKey)) throw new GameError('That name is taken in this game. Choose another.');
 
     const player = {
-      id: randomUUID(),
-      token: randomUUID(), // Secret that lets this player reconnect. Never sent to anyone else.
+      id,
+      token, // Secret that lets this player reconnect. Never sent to anyone else.
       name,
       score: 0,
       totalMs: 0,
-      connections: 0,
       answers: new Map(), // questionIndex -> { choice, correct, points }
     };
-    this.players.set(player.id, player);
+    this.players.set(id, player);
+    this.takenNames.add(nameKey);
+    this.ranking = null;
     return player;
   }
 
@@ -57,24 +69,25 @@ export class Game {
     return [...this.players.values()].find((player) => player.token === token);
   }
 
-  start() {
+  start(at) {
     if (this.phase !== 'lobby') throw new GameError('This game has already started.');
     if (this.players.size === 0) throw new GameError('Wait for at least one player to join.');
-    this.openNextQuestion();
+    this.openNextQuestion(at);
   }
 
-  openNextQuestion() {
+  openNextQuestion(at) {
     this.questionIndex += 1;
     this.phase = 'question';
-    this.openedAt = this.now();
-    this.closesAt = this.openedAt + this.questionMs;
+    this.openedAt = at;
+    this.closesAt = at + this.questionMs;
+    this.answeredThisQuestion = 0;
   }
 
-  submitAnswer(playerId, choice) {
+  submitAnswer(playerId, choice, at) {
     const player = this.players.get(playerId);
     if (!player) throw new GameError('You are not part of this game.');
     if (this.phase !== 'question') throw new GameError('This question is closed.');
-    const elapsed = this.now() - this.openedAt;
+    const elapsed = Math.max(0, at - this.openedAt);
     if (elapsed > this.questionMs) throw new GameError('Time is up for this question.');
     if (player.answers.has(this.questionIndex)) throw new GameError('You already answered this question.');
     const { choices, correctIndex } = this.currentQuestion;
@@ -88,62 +101,69 @@ export class Game {
     player.answers.set(this.questionIndex, { choice, correct, points });
     player.score += points;
     if (correct) player.totalMs += elapsed;
-    return { accepted: true };
+    this.answeredThisQuestion += 1;
+    this.ranking = null;
   }
 
-  everyoneConnectedAnswered() {
-    const connected = [...this.players.values()].filter((player) => player.connections > 0);
-    return connected.length > 0 && connected.every((player) => player.answers.has(this.questionIndex));
+  everyoneAnswered() {
+    return this.players.size > 0 && this.answeredThisQuestion === this.players.size;
   }
 
-  closeQuestion() {
-    if (this.phase !== 'question') return false;
+  // Several servers may ask to close the same question. Only the first request
+  // counts, because the later ones name a question that has already closed.
+  closeQuestion(questionNumber) {
+    if (this.phase !== 'question' || questionNumber !== this.questionNumber) return false;
     this.phase = 'reveal';
     return true;
   }
 
-  advance() {
+  // The number stops one double-click from skipping a question.
+  advance(fromQuestion, at) {
     if (this.phase !== 'reveal') throw new GameError('Wait for this question to close first.');
+    if (fromQuestion !== this.questionNumber) throw new GameError('This game has already moved on.');
     if (this.questionIndex + 1 >= this.quiz.questions.length) {
       this.phase = 'finished';
       this.closesAt = null;
       return;
     }
-    this.openNextQuestion();
+    this.openNextQuestion(at);
   }
 
   // Highest score first. Ties go to the faster player, then alphabetically,
-  // so every viewer always sees the same order.
+  // so every viewer on every server sees the same order.
   rankedPlayers() {
-    return [...this.players.values()].sort(
-      (a, b) => b.score - a.score || a.totalMs - b.totalMs || a.name.localeCompare(b.name),
-    );
+    if (!this.ranking) {
+      this.ranking = [...this.players.values()].sort(
+        (a, b) => b.score - a.score || a.totalMs - b.totalMs || a.name.localeCompare(b.name),
+      );
+      this.ranking.forEach((player, index) => {
+        player.rank = index + 1;
+      });
+    }
+    return this.ranking;
   }
 
   leaderboard() {
-    return this.rankedPlayers().map((player, index) => ({
-      id: player.id,
-      rank: index + 1,
-      name: player.name,
-      score: player.score,
-    }));
+    return this.rankedPlayers()
+      .slice(0, LEADERBOARD_SIZE)
+      .map(({ id, rank, name, score }) => ({ id, rank, name, score }));
   }
 
   // Everything both hosts and players may see. The correct answer is only
   // included after the question closes, so it can't be read from network traffic.
-  sharedView() {
+  sharedView(now) {
     const question = this.currentQuestion;
     const view = {
       code: this.code,
       quizTitle: this.quiz.title,
       phase: this.phase,
-      questionNumber: this.questionIndex + 1,
+      questionNumber: this.questionNumber,
       totalQuestions: this.quiz.questions.length,
       playerCount: this.players.size,
-      serverNow: this.now(),
+      serverNow: now,
     };
     if (this.phase === 'lobby') {
-      view.players = [...this.players.values()].map(({ id, name }) => ({ id, name }));
+      view.players = [...this.players.values()].slice(0, LOBBY_NAMES_SHOWN).map(({ id, name }) => ({ id, name }));
     }
     if (this.phase === 'question' || this.phase === 'reveal') {
       view.question = { text: question.text, choices: question.choices };
@@ -157,35 +177,30 @@ export class Game {
     return view;
   }
 
-  hostView() {
-    const view = { ...this.sharedView(), role: 'host' };
+  hostView(now, shared = this.sharedView(now)) {
+    const view = { ...shared, role: 'host' };
     if (this.phase === 'question' || this.phase === 'reveal') {
-      const answers = [...this.players.values()]
-        .map((player) => player.answers.get(this.questionIndex))
-        .filter(Boolean);
-      view.answeredCount = answers.length;
+      view.answeredCount = this.answeredThisQuestion;
       if (this.phase === 'reveal') {
-        view.choiceCounts = this.currentQuestion.choices.map(
-          (_, index) => answers.filter((answer) => answer.choice === index).length,
-        );
+        const counts = this.currentQuestion.choices.map(() => 0);
+        for (const player of this.players.values()) {
+          const answer = player.answers.get(this.questionIndex);
+          if (answer) counts[answer.choice] += 1;
+        }
+        view.choiceCounts = counts;
       }
     }
     return view;
   }
 
-  playerView(playerId) {
+  playerView(playerId, now, shared = this.sharedView(now)) {
     const player = this.players.get(playerId);
-    const ranked = this.rankedPlayers();
+    this.rankedPlayers();
     const answer = player.answers.get(this.questionIndex);
     const view = {
-      ...this.sharedView(),
+      ...shared,
       role: 'player',
-      me: {
-        id: player.id,
-        name: player.name,
-        score: player.score,
-        rank: ranked.findIndex((entry) => entry.id === player.id) + 1,
-      },
+      me: { id: player.id, name: player.name, score: player.score, rank: player.rank },
     };
     if (this.phase === 'question') view.me.answeredChoice = answer?.choice ?? null;
     if (this.phase === 'reveal') {
