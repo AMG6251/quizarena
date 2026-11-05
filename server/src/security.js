@@ -1,4 +1,5 @@
 // Protections added in the Stage 3 security audit. See docs/security-audit.md.
+import net from 'node:net';
 
 // Counts actions per key and refuses them once a limit is reached. Each key may
 // do `limit` actions per `windowMs`, refilling steadily rather than all at once.
@@ -48,6 +49,60 @@ export function originAllowed(origin, host, extraOrigins = []) {
   } catch {
     return false;
   }
+}
+
+// PROXY protocol (version 1). The load balancer only passes bytes along, so behind
+// it every connection seems to come from the balancer's own address. The balancer
+// therefore starts each connection with one line naming the real client:
+//   PROXY TCP4 203.0.113.7 172.18.0.5 51234 3000\r\n
+// A server only reads that line when told it sits behind the balancer, because
+// anyone else could send a fake one.
+const MAX_PROXY_LINE = 108; // The longest line the protocol allows.
+
+export function proxyLine(client) {
+  const family = client.remoteFamily === 'IPv6' ? 'TCP6' : 'TCP4';
+  return `PROXY ${family} ${client.remoteAddress} ${client.localAddress} ${client.remotePort} ${client.localPort}\r\n`;
+}
+
+export function parseProxyLine(line) {
+  const parts = line.split(' ');
+  if (parts[0] !== 'PROXY' || !['TCP4', 'TCP6'].includes(parts[1]) || parts.length !== 6) return null;
+  return parts[2];
+}
+
+// Returns a TCP server that reads the PROXY line from each connection, records
+// the real address on the socket as `clientAddress`, and hands the rest of the
+// connection to the HTTP server. Connections without a valid line are closed.
+export function acceptProxyProtocol(httpServer, { timeoutMs = 5000 } = {}) {
+  return net.createServer((socket) => {
+    let buffer = Buffer.alloc(0);
+    socket.on('error', () => {});
+    socket.setTimeout(timeoutMs, () => socket.destroy());
+    const onData = (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const end = buffer.indexOf('\r\n');
+      if (end === -1) {
+        if (buffer.length > MAX_PROXY_LINE) socket.destroy();
+        return;
+      }
+      socket.off('data', onData);
+      socket.setTimeout(0);
+      const address = parseProxyLine(buffer.subarray(0, end).toString('latin1'));
+      if (!address) return socket.destroy();
+      socket.clientAddress = address;
+      socket.pause();
+      const rest = buffer.subarray(end + 2);
+      if (rest.length) socket.unshift(rest);
+      httpServer.emit('connection', socket);
+      socket.resume();
+    };
+    socket.on('data', onData);
+  });
+}
+
+// The real client address: from the PROXY line when there was one.
+export function clientAddress(rawSocket) {
+  return rawSocket?.clientAddress ?? rawSocket?.remoteAddress ?? 'unknown';
 }
 
 // Security headers for every HTTP response.

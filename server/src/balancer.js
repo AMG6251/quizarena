@@ -1,7 +1,7 @@
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RateLimiter, securityEvent } from './security.js';
+import { RateLimiter, proxyLine, securityEvent } from './security.js';
 
 // A small load balancer. It passes each new connection to the next healthy server
 // in turn, and checks every server regularly so it can skip any that have crashed.
@@ -19,13 +19,28 @@ export function createBalancer({
   checkTimeoutMs = 200,
   maxConnectionsPerIp = 0,
   newConnectionsPerMinute = 0,
+  proxyProtocol = false, // Start each connection with a PROXY line naming the real client.
 }) {
   const servers = backends.map(({ host, port }) => ({ host, port, healthy: true }));
   let nextIndex = 0;
   const stats = { connections: 0, failedOver: 0, refused: 0, limited: 0 };
   const openByIp = new Map();
   const recent = newConnectionsPerMinute ? new RateLimiter({ limit: newConnectionsPerMinute, windowMs: 60000 }) : null;
-  const sweep = setInterval(() => recent?.sweep(), 60000);
+  const reportLimiter = new RateLimiter({ limit: 1, windowMs: 10000 });
+  const unreported = new Map(); // `${problem}|${ip}` -> refusals since the last log line
+  const sweep = setInterval(() => {
+    recent?.sweep();
+    reportLimiter.sweep();
+  }, 60000);
+  // Writes out refusals that were held back, so a short flood is still counted in full.
+  const flush = setInterval(() => {
+    for (const [slot, refused] of unreported) {
+      const [problem, ip] = slot.split('|');
+      securityEvent(problem, { serverId: 'balancer', ip, refused });
+    }
+    unreported.clear();
+  }, 10000);
+  flush.unref();
   sweep.unref();
 
   function overLimit(ip) {
@@ -56,6 +71,7 @@ export function createBalancer({
     upstream.once('connect', () => {
       established = true;
       server.healthy = true;
+      if (proxyProtocol) upstream.write(proxyLine(client));
       for (const chunk of firstBytes.splice(0)) upstream.write(chunk);
       client.removeAllListeners('data');
       client.pipe(upstream);
@@ -84,8 +100,14 @@ export function createBalancer({
     const problem = overLimit(ip);
     if (problem) {
       stats.limited += 1;
-      // Only the first refusal in a burst is reported, so a flood can't flood the log.
-      if (stats.limited % 100 === 1) securityEvent(problem, { serverId: 'balancer', ip, refusedSoFar: stats.limited });
+      // At most one line per address and problem every 10 seconds, with how many
+      // were refused since the last line, so a flood is reported but can't flood the log.
+      const slot = `${problem}|${ip}`;
+      unreported.set(slot, (unreported.get(slot) ?? 0) + 1);
+      if (reportLimiter.take(slot)) {
+        securityEvent(problem, { serverId: 'balancer', ip, refused: unreported.get(slot) });
+        unreported.delete(slot);
+      }
       client.destroy();
       return;
     }
@@ -127,6 +149,7 @@ export function createBalancer({
     close() {
       clearInterval(checker);
       clearInterval(sweep);
+      clearInterval(flush);
       return new Promise((resolve) => tcp.close(resolve));
     },
   };
@@ -144,7 +167,8 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
   const backends = parseBackends(process.env.BACKENDS ?? 'localhost:3001,localhost:3002');
   const maxConnectionsPerIp = Number(process.env.MAX_CONNECTIONS_PER_IP ?? 50);
   const newConnectionsPerMinute = Number(process.env.NEW_CONNECTIONS_PER_MINUTE ?? 120);
-  createBalancer({ backends, maxConnectionsPerIp, newConnectionsPerMinute }).tcp.listen(port, () => {
+  const proxyProtocol = process.env.PROXY_PROTOCOL === '1';
+  createBalancer({ backends, maxConnectionsPerIp, newConnectionsPerMinute, proxyProtocol }).tcp.listen(port, () => {
     console.log(`Load balancer on port ${port}, sharing traffic across ${backends.length} servers`);
   });
 }

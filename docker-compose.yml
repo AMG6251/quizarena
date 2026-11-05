@@ -10,14 +10,15 @@ services:
     volumes:
       - redis-data:/data
 
-  # Every connection reaches the servers from the balancer's address, so the
-  # balancer limits connections per address and the servers don't.
+  # The servers have no published ports, so only the balancer can reach them.
+  # That's what makes it safe for them to trust the balancer's PROXY line, which
+  # tells them each client's real address.
   server1: &server
     build: .
     environment:
       REDIS_URL: redis://redis:6379
       SERVER_ID: server1
-      MAX_CONNECTIONS_PER_IP: "0"
+      TRUST_PROXY_PROTOCOL: "1"
     depends_on:
       - redis
 
@@ -26,14 +27,14 @@ services:
     environment:
       REDIS_URL: redis://redis:6379
       SERVER_ID: server2
-      MAX_CONNECTIONS_PER_IP: "0"
+      TRUST_PROXY_PROTOCOL: "1"
 
   server3:
     <<: *server
     environment:
       REDIS_URL: redis://redis:6379
       SERVER_ID: server3
-      MAX_CONNECTIONS_PER_IP: "0"
+      TRUST_PROXY_PROTOCOL: "1"
 
   balancer:
     build: .
@@ -41,6 +42,7 @@ services:
     environment:
       PORT: "3000"
       BACKENDS: server1:3000,server2:3000,server3:3000
+      PROXY_PROTOCOL: "1"
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

@@ -5,7 +5,8 @@ import { io } from 'socket.io-client';
 import { createBalancer } from '../src/balancer.js';
 import { MemoryEventLog } from '../src/eventLog.js';
 import { cleanName } from '../src/game.js';
-import { RateLimiter, originAllowed } from '../src/security.js';
+import { createServer } from 'node:http';
+import { RateLimiter, acceptProxyProtocol, originAllowed, parseProxyLine } from '../src/security.js';
 import { createApp } from '../src/server.js';
 
 // Checks for the problems found in the Stage 3 audit (docs/security-audit.md).
@@ -131,6 +132,46 @@ test('the rate limiter refills over time', () => {
   assert.equal(limiter.take('a', 0), false);
   assert.equal(limiter.take('a', 500), true);
   assert.equal(limiter.take('b', 0), true);
+});
+
+test('behind the balancer, the server sees the real client address', async () => {
+  const lines = [];
+  const original = console.log;
+  console.log = (line) => lines.push(line);
+  const inner = createApp({ log: new MemoryEventLog(), security: { maxConnectionsPerIp: 0 } });
+  const server = acceptProxyProtocol(inner.httpServer);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const balancer = createBalancer({ backends: [{ host: '127.0.0.1', port: server.address().port }], proxyProtocol: true });
+  await new Promise((resolve) => balancer.tcp.listen(0, '127.0.0.1', resolve));
+  try {
+    // A web page fetched through the balancer still works.
+    const response = await fetch(`http://127.0.0.1:${balancer.tcp.address().port}/api/quizzes`);
+    assert.equal(response.status, 200);
+    // A blocked connection is logged with the client's address, not the balancer's.
+    const evil = io(`http://127.0.0.1:${balancer.tcp.address().port}`, {
+      transports: ['websocket'], forceNew: true, reconnection: false, extraHeaders: { Origin: 'https://evil.example' },
+    });
+    assert.equal(await opened(evil), false);
+    const event = lines.map((line) => JSON.parse(line)).find((entry) => entry.type === 'origin_blocked');
+    assert.equal(event.ip, '127.0.0.1');
+  } finally {
+    console.log = original;
+    await balancer.close();
+    await inner.close();
+    server.close();
+  }
+  // A connection that doesn't start with a PROXY line is closed.
+  const direct = acceptProxyProtocol(createServer());
+  await new Promise((resolve) => direct.listen(0, '127.0.0.1', resolve));
+  const status = await fetch(`http://127.0.0.1:${direct.address().port}/`).then((r) => r.status).catch(() => 'closed');
+  assert.equal(status, 'closed');
+  direct.close();
+});
+
+test('PROXY lines are read strictly', () => {
+  assert.equal(parseProxyLine('PROXY TCP4 203.0.113.7 10.0.0.1 51234 3000'), '203.0.113.7');
+  assert.equal(parseProxyLine('PROXY UNKNOWN'), null);
+  assert.equal(parseProxyLine('GET / HTTP/1.1'), null);
 });
 
 test('the balancer limits open connections per address', async () => {

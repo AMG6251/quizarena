@@ -22,7 +22,9 @@ If the `ANTHROPIC_API_KEY` environment variable is set, hosts can also choose "A
 
 ### Security settings
 
-Each server allows 20 open connections and 120 new connections a minute from one address. Raise the first with `MAX_CONNECTIONS_PER_IP` if many players share one network, or set it to `0` to turn both limits off. Browsers may only connect from a page on the same site. Add other sites with `ALLOWED_ORIGINS`, separated by commas (the development server on port 5173 is allowed by default). When a protection is triggered, the server writes a line of JSON starting with `{"log":"security"` to its output.
+Each server allows 20 open connections and 120 new connections a minute from one address. Raise the first with `MAX_CONNECTIONS_PER_IP` if many players share one network, or set it to `0` to turn both limits off. Browsers may only connect from a page on the same site. Add other sites with `ALLOWED_ORIGINS`, separated by commas (the development server on port 5173 is allowed by default). When a protection is triggered, the server writes a line of JSON starting with `{"log":"security"` to its output. The separate [Security Sentinel](https://github.com/AMG6251/security-sentinel) project reads these lines and raises alerts.
+
+Behind the load balancer, the servers learn each client's real address from the balancer through the PROXY protocol. The Docker setup turns this on with `PROXY_PROTOCOL=1` on the balancer and `TRUST_PROXY_PROTOCOL=1` on the servers. Only set the second one on servers that the balancer alone can reach.
 
 To work on the code, run `npm run dev:server` and `npm run dev:client` in two terminals, then open http://localhost:5173.
 
@@ -87,7 +89,7 @@ npm run test:load -- --players=500 --servers=2
 - **The correct answer stays on the server until the question closes.** Players can't find it by reading network traffic. A test checks this.
 - **AI output is treated as untrusted input.** Claude must return a fixed JSON shape, and the server still checks every question (4 different choices, one valid answer, length limits) and drops bad ones. The whole quiz is saved in the game's first event, so any server can rebuild the game after a crash.
 - **Requests are checked before they reach the log.** The log is the source of truth, but a request that can never count, such as a second answer, is refused before it's written, so nobody can fill the log every server has to replay. The game still checks everything again when the event comes back. See `docs/security-audit.md`.
-- **Limits are set at the edge of the system.** Behind the load balancer every connection reaches a server from the balancer's address, so limits per address are set at the balancer, and the servers set limits per connection.
+- **Servers know who they're talking to, even behind the balancer.** The balancer passes each client's real address to the servers with the PROXY protocol, so limits per address and security logs name the real client rather than the balancer.
 - **Each person gets their own view of the game.** A player's secret reconnection token never reaches anyone else.
 
 See `NOTES.md` for progress, known limits and next steps.

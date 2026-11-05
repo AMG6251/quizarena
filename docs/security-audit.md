@@ -8,7 +8,7 @@ Everything a player's browser can reach was in scope: the web page, the `/api` r
 
 Each attack is a script in `server/tools/attacks.js`. It starts a fresh server for every attack, runs it from one computer as one attacker would, and reports what got through. The same script was run before the fixes and after them, so every result below is measured, not estimated. Run it yourself with `node server/tools/attacks.js`.
 
-The fixes are covered by 10 tests in `server/test/security.test.js`, so they can't quietly stop working.
+The fixes are covered by 12 tests in `server/test/security.test.js`, so they can't quietly stop working.
 
 ## Summary
 
@@ -69,7 +69,7 @@ Limits per connection mean little if an attacker can open as many connections as
 
 **Fix.** Each server allows 20 open connections per address, and 120 new ones a minute. When many connections arrive at the same moment, they can all pass the first check before any is counted, which let 96 of 150 through during testing. So the count is checked again once each connection is set up, and extras are closed.
 
-Behind the load balancer, every connection reaches a server from the balancer's own address, so a per-address limit on the servers would block everyone at once. In the Docker setup, the servers turn that limit off and the balancer enforces 50 open connections and 120 new connections a minute per address instead. A test with 70 connections through the Docker balancer refused the extra ones.
+Behind the load balancer, every connection reaches a server from the balancer's own address, so a per-address limit on the servers would block everyone at once. The balancer therefore enforces 50 open connections and 120 new connections a minute per address too. A test with 70 connections through the Docker balancer refused the extra ones. (Stage 4 later fixed the address problem itself. See "Found while building Stage 4" below.)
 
 ### 7. AI quiz cooldown skipped by reconnecting (Medium)
 
@@ -108,10 +108,27 @@ The game was played in a browser after this change to confirm the page, its font
 - **Claiming extra time or points.** Timing comes from the event log's clock and scores are calculated on the server. Existing tests cover this.
 - **Taking over another player.** Reconnection tokens are random 122-bit values and are never sent to anyone else. An existing test checks this.
 
+## Found while building Stage 4
+
+Running the Stage 4 detection rules (the separate Security Sentinel project) on real logs from the Docker setup showed two more problems. Both are fixed.
+
+### 11. Alerts named the load balancer, not the attacker (Medium)
+
+The balancer only passes bytes along, so the game servers saw every connection as coming from the balancer's address (172.18.0.6). Every security event from a server named that address. The detection rules therefore blamed the balancer for code guessing, and one address couldn't be linked across the balancer's and the servers' logs. Per-address limits on the servers had to be turned off for the same reason.
+
+**Fix.** The balancer now uses the PROXY protocol: it starts each connection to a server with one line naming the real client, for example `PROXY TCP4 203.0.113.7 172.18.0.5 51234 3000`. A server reads that line only when `TRUST_PROXY_PROTOCOL=1` is set, and closes any connection that doesn't start with a valid one, because otherwise anyone could claim to be any address. That setting is safe in Docker because the servers have no published ports, so only the balancer can reach them. Servers now apply their own per-address limits in Docker as well, and every event from the balancer and the servers names the same client.
+
+### 12. Security logs hid or exaggerated floods (Medium)
+
+To stop a flood from flooding the log, the balancer reported only the first refused connection and then every 100th, counted since the balancer started. After one earlier test, a fresh flood of 80 connections wrote **no line at all**, so it was invisible to detection. A single server had the opposite problem: it wrote a line for every refused connection, so a flood would have flooded its log.
+
+**Fix.** Both now write at most one line per address and problem every 10 seconds, with a `refused` count of the connections refused since the last line. Counts held back are written out every 10 seconds, so a short flood is counted in full. In the Stage 4 attack run, the log showed all 31 refused connections in 2 lines.
+
 ## Risks that remain
 
 - **Redis has no password.** In Docker it's only reachable from this computer and the game's own network, but anything running on this computer could read every game, including answers and tokens. Before running this anywhere shared, set a Redis password and remove the port mapping.
-- **In the local Docker setup, everyone shares one address.** Docker Desktop makes every connection from this computer appear to come from its own gateway address (172.18.0.1 here), so the balancer's limit of 50 applies to all local players together. On a real network each player would have their own address.
+- **In the local Docker setup, everyone shares one address.** Docker Desktop makes every connection from this computer appear to come from its own gateway address (172.18.0.1 here), so the limits per address apply to all local players together. On a real network each player would have their own address, which the PROXY protocol now passes through to the servers.
+- **Trusting PROXY lines is only safe while the servers are hidden.** If a server's port were published, anyone could send a fake PROXY line. Only set `TRUST_PROXY_PROTOCOL` on servers the balancer alone can reach.
 - **Several people on one network share an address.** A school or office behind one router counts as one address, so a large class could hit the 20-connection limit on a single server. It can be raised with `MAX_CONNECTIONS_PER_IP`.
 - **The AI daily limit is per server.** With three servers the real cap is 150 quizzes a day. Sharing the count through Redis would fix this.
 - **No HTTPS.** Everything runs on one computer. A public deployment would need TLS.
@@ -122,7 +139,7 @@ The game was played in a browser after this change to confirm the page, its font
 The fixes also write one line of JSON to the server output whenever a protection is triggered, for example:
 
 ```
-{"log":"security","time":"2026-11-05T15:58:52.258Z","type":"too_many_connections","serverId":"balancer","ip":"::ffff:172.18.0.1","refusedSoFar":1}
+{"log":"security","time":"2026-11-05T16:34:27.306Z","type":"too_many_connections","serverId":"balancer","ip":"::ffff:172.18.0.1","refused":30}
 ```
 
 The types are `origin_blocked`, `too_many_connections`, `connecting_too_fast`, `rate_limited` and `code_guessing`. Stage 4's detection rules will read these lines.

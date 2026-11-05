@@ -8,7 +8,7 @@ import { Server } from 'socket.io';
 import { LogUnavailableError } from './eventLog.js';
 import { Game, GameError } from './game.js';
 import { findQuiz, listQuizzes } from './quizzes.js';
-import { RateLimiter, originAllowed, securityEvent, securityHeaders } from './security.js';
+import { RateLimiter, clientAddress, originAllowed, securityEvent, securityHeaders } from './security.js';
 
 // Connects browsers to games. A server never changes a game directly. It writes
 // each action to the event log, then applies events as it reads them back. Every
@@ -42,22 +42,41 @@ export function createApp({
   const httpServer = createServer(app);
   const connectionsByIp = new Map();
   const newConnectionLimiter = new RateLimiter({ limit: 120, windowMs: 60000 }); // Per address.
-  const reportLimiter = new RateLimiter({ limit: 1, windowMs: 60000 }); // One log line per address a minute.
+  // Refused connections are reported at most once per address and problem every
+  // 10 seconds, with a count, so a flood shows up in the log without flooding it.
+  const reportLimiter = new RateLimiter({ limit: 1, windowMs: 10000 });
+  const unreported = new Map();
+  const reportRefusal = (type, ip) => {
+    const slot = `${type}|${ip}`;
+    unreported.set(slot, (unreported.get(slot) ?? 0) + 1);
+    if (!reportLimiter.take(slot)) return;
+    securityEvent(type, { serverId, ip, refused: unreported.get(slot) });
+    unreported.delete(slot);
+  };
+  // Writes out refusals that were held back, so a short flood is still counted in full.
+  const refusalFlush = setInterval(() => {
+    for (const [slot, refused] of unreported) {
+      const [type, ip] = slot.split('|');
+      securityEvent(type, { serverId, ip, refused });
+    }
+    unreported.clear();
+  }, 10000);
+  refusalFlush.unref();
   const io = new Server(httpServer, {
     maxHttpBufferSize: MAX_MESSAGE_BYTES,
     allowRequest: (req, callback) => {
-      const ip = req.socket.remoteAddress;
+      const ip = clientAddress(req.socket);
       if (!originAllowed(req.headers.origin, req.headers.host, security.extraOrigins)) {
         securityEvent('origin_blocked', { serverId, ip, origin: String(req.headers.origin).slice(0, 200) });
         return callback('Origin not allowed', false);
       }
       if (security.maxConnectionsPerIp && (connectionsByIp.get(ip) ?? 0) >= security.maxConnectionsPerIp) {
-        securityEvent('too_many_connections', { serverId, ip });
+        reportRefusal('too_many_connections', ip);
         return callback('Too many connections', false);
       }
       // Without this, closing a connection and opening a new one would reset every per-connection limit.
       if (security.maxConnectionsPerIp && !newConnectionLimiter.take(ip)) {
-        if (reportLimiter.take(ip)) securityEvent('connecting_too_fast', { serverId, ip });
+        reportRefusal('connecting_too_fast', ip);
         return callback('Connecting too fast', false);
       }
       callback(null, true);
@@ -69,7 +88,7 @@ export function createApp({
   const joinLimiter = new RateLimiter({ limit: 5, windowMs: 60000 });
   const hostLimiter = new RateLimiter({ limit: 3, windowMs: 60000 });
   const limiterSweep = setInterval(
-    () => [actionLimiter, joinLimiter, hostLimiter, newConnectionLimiter].forEach((l) => l.sweep()),
+    () => [actionLimiter, joinLimiter, hostLimiter, newConnectionLimiter, reportLimiter].forEach((l) => l.sweep()),
     60000,
   );
   limiterSweep.unref();
@@ -326,7 +345,7 @@ export function createApp({
         socket.refusals = (socket.refusals ?? 0) + 1;
         // Report the first refusal and then every 50th, so a flood can't flood the log too.
         if (socket.refusals % 50 === 1) {
-          securityEvent('rate_limited', { serverId, ip: socket.handshake.address, socketId: socket.id, event, refusals: socket.refusals });
+          securityEvent('rate_limited', { serverId, ip: socket.clientIp, socketId: socket.id, event, refusals: socket.refusals });
         }
         return reply({ ok: false, error: 'Too many requests. Slow down and try again in a moment.' });
       }
@@ -352,7 +371,7 @@ export function createApp({
   function noteFailedLookup(socket) {
     socket.failedLookups = (socket.failedLookups ?? 0) + 1;
     if (socket.failedLookups === MAX_FAILED_LOOKUPS) {
-      securityEvent('code_guessing', { serverId, ip: socket.handshake.address, socketId: socket.id, failedLookups: MAX_FAILED_LOOKUPS });
+      securityEvent('code_guessing', { serverId, ip: socket.clientIp, socketId: socket.id, failedLookups: MAX_FAILED_LOOKUPS });
       setTimeout(() => socket.disconnect(true), 0);
     }
   }
@@ -361,12 +380,14 @@ export function createApp({
   // applies the same rules again when the event comes back, but a request that is
   // obviously invalid never takes up space in the log that every server replays.
   io.on('connection', (socket) => {
-    const ip = socket.handshake.address;
+    // The real client address, even behind the load balancer (see acceptProxyProtocol).
+    const ip = clientAddress(socket.request.socket);
+    socket.clientIp = ip;
     connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
     // Checked again here, because many connections opened at the same moment can
     // all pass the check in allowRequest before any of them is counted.
     if (security.maxConnectionsPerIp && connectionsByIp.get(ip) > security.maxConnectionsPerIp) {
-      securityEvent('too_many_connections', { serverId, ip });
+      reportRefusal('too_many_connections', ip);
       socket.disconnect(true);
     }
     socket.on('disconnect', () => {
@@ -474,6 +495,7 @@ export function createApp({
     async close() {
       clearInterval(cleanup);
       clearInterval(limiterSweep);
+      clearInterval(refusalFlush);
       for (const room of rooms.values()) {
         clearTimeout(room.timer);
         clearTimeout(room.flushTimer);
