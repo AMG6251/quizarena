@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useGame } from './useGame.js';
 
 const LETTERS = ['A', 'B', 'C', 'D'];
+const AI_QUIZ = '__ai__';
 
 export default function App() {
   const { state, connected, resuming, send, enter, leave } = useGame();
@@ -46,6 +47,10 @@ function Home({ enter, run, alert }) {
   const [name, setName] = useState('');
   const [quizzes, setQuizzes] = useState([]);
   const [quizId, setQuizId] = useState('');
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [topic, setTopic] = useState('');
+  const [creating, setCreating] = useState(false);
+  const useAi = quizId === AI_QUIZ;
 
   useEffect(() => {
     fetch('/api/quizzes')
@@ -55,7 +60,23 @@ function Home({ enter, run, alert }) {
         setQuizId(list[0]?.id ?? '');
       })
       .catch(() => setQuizzes([]));
+    fetch('/api/features')
+      .then((response) => response.json())
+      .then((features) => setAiEnabled(Boolean(features.aiQuizzes)))
+      .catch(() => setAiEnabled(false));
   }, []);
+
+  const createGame = () =>
+    run(async () => {
+      setCreating(true);
+      try {
+        // Writing a quiz with AI can take up to a minute, so wait longer for the reply.
+        if (useAi) await enter('host:create', { topic }, 90000);
+        else await enter('host:create', { quizId });
+      } finally {
+        setCreating(false);
+      }
+    });
 
   return (
     <main className="home">
@@ -96,22 +117,36 @@ function Home({ enter, run, alert }) {
         className="host-start"
         onSubmit={(event) => {
           event.preventDefault();
-          run(() => enter('host:create', { quizId }));
+          createGame();
         }}
       >
         <h2>Host a game</h2>
         <label>
           Quiz
-          <select value={quizId} onChange={(event) => setQuizId(event.target.value)}>
+          <select value={quizId} onChange={(event) => setQuizId(event.target.value)} disabled={creating}>
             {quizzes.map((quiz) => (
               <option key={quiz.id} value={quiz.id}>
                 {quiz.title} ({quiz.questionCount} questions)
               </option>
             ))}
+            {aiEnabled && <option value={AI_QUIZ}>Any topic, written by AI</option>}
           </select>
         </label>
-        <button className="secondary" disabled={!quizId}>
-          Create game
+        {useAi && (
+          <label>
+            Topic
+            <input
+              value={topic}
+              onChange={(event) => setTopic(event.target.value)}
+              maxLength={80}
+              placeholder="For example: the solar system"
+              disabled={creating}
+              required
+            />
+          </label>
+        )}
+        <button className="secondary" disabled={!quizId || creating}>
+          {creating ? (useAi ? 'Writing your quiz…' : 'Creating…') : 'Create game'}
         </button>
       </form>
     </main>

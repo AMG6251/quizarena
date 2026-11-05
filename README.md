@@ -16,6 +16,10 @@ npm start
 
 Open http://localhost:3000 in one window and create a game. Open a private window, or another browser, and join with the game code.
 
+### AI quizzes (optional)
+
+If the `ANTHROPIC_API_KEY` environment variable is set, hosts can also choose "Any topic, written by AI", type a topic, and Claude writes an 8-question quiz. Without a key, that option is hidden and the saved quizzes work as normal. Each quiz costs a few cents. The server allows one per host every 15 seconds and 50 a day (change it with `AI_DAILY_LIMIT`).
+
 To work on the code, run `npm run dev:server` and `npm run dev:client` in two terminals, then open http://localhost:5173.
 
 Run the tests with `npm test`.
@@ -59,6 +63,8 @@ npm run test:load -- --players=500 --servers=2
 | `server/src/balancer.js` | A small load balancer that skips servers that have crashed. |
 | `server/tools/` | The load, crash and Redis failure experiments. |
 | `server/src/quizzes.js` | The saved questions. |
+| `server/src/aiQuiz.js` | Optional AI quizzes: asks Claude for a quiz, checks every question, shuffles the choices and limits how often it's used. |
+| `server/test/aiQuiz.test.js` | Tests AI quizzes with a fake AI client, so no key or money is needed. |
 | `server/test/game.test.js` | Tests the rules alone. |
 | `server/test/live.test.js` | Tests real connections to a running server. |
 | `server/test/cluster.test.js` | Tests two servers sharing Redis. Skipped unless `REDIS_URL` is set. |
@@ -71,6 +77,7 @@ npm run test:load -- --players=500 --servers=2
 - **A crash loses nothing that was accepted.** A server's game state can be rebuilt from the log, so players simply reconnect to another server.
 - **The server decides everything.** The browser's clock and score are never trusted, so a player can't simply claim more time or points. All timing comes from the log's single clock.
 - **The correct answer stays on the server until the question closes.** Players can't find it by reading network traffic. A test checks this.
+- **AI output is treated as untrusted input.** Claude must return a fixed JSON shape, and the server still checks every question (4 different choices, one valid answer, length limits) and drops bad ones. The whole quiz is saved in the game's first event, so any server can rebuild the game after a crash.
 - **Each person gets their own view of the game.** A player's secret reconnection token never reaches anyone else.
 
 See `NOTES.md` for progress, known limits and next steps.

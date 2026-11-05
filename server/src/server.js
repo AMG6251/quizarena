@@ -19,7 +19,7 @@ const BROADCAST_INTERVAL_MS = 100;
 const IDLE_ROOM_MS = 2 * 60 * 60 * 1000;
 const CLOSE_JITTER_MS = 40;
 
-export function createApp({ log, questionMs = 20000, serverId = randomUUID().slice(0, 8) }) {
+export function createApp({ log, questionMs = 20000, serverId = randomUUID().slice(0, 8), quizGenerator = null }) {
   const app = express();
   const httpServer = createServer(app);
   const io = new Server(httpServer);
@@ -32,6 +32,7 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
     res.json({ status: 'ok', serverId, rooms: rooms.size, connections: io.engine.clientsCount, ...stats });
   });
   app.get('/api/quizzes', (_req, res) => res.json(listQuizzes()));
+  app.get('/api/features', (_req, res) => res.json({ aiQuizzes: Boolean(quizGenerator) }));
 
   const clientDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../client/dist');
   if (existsSync(clientDist)) app.use(express.static(clientDist));
@@ -64,7 +65,8 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
   }
 
   function buildRoom(code, created) {
-    const quiz = findQuiz(created.quizId);
+    // An AI quiz is saved inside the 'created' event, so any server can rebuild the game.
+    const quiz = created.quiz ?? findQuiz(created.quizId);
     return {
       game: new Game({ code, quiz, questionMs: created.questionMs }),
       hostToken: created.hostToken,
@@ -278,12 +280,19 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
   }
 
   io.on('connection', (socket) => {
-    on(socket, 'host:create', async ({ quizId }) => {
-      const quiz = findQuiz(quizId);
-      if (!quiz) throw new GameError('Choose a quiz to host.');
+    on(socket, 'host:create', async ({ quizId, topic }) => {
+      let quiz;
+      if (topic !== undefined) {
+        if (!quizGenerator) throw new GameError('AI quizzes are turned off on this server. Choose a saved quiz.');
+        quiz = await quizGenerator.generate(topic, socket.id);
+      } else {
+        quiz = findQuiz(quizId);
+        if (!quiz) throw new GameError('Choose a quiz to host.');
+      }
       const code = await newCode();
       const hostToken = randomUUID();
-      await log.append(code, { type: 'created', code, quizId, hostToken, questionMs });
+      const created = { type: 'created', code, hostToken, questionMs };
+      await log.append(code, quiz.generated ? { ...created, quiz } : { ...created, quizId: quiz.id });
       const room = await getRoom(code);
       attach(socket, room, 'host');
       return { code, token: hostToken, role: 'host' };

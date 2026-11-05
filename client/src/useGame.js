@@ -55,10 +55,10 @@ export function useGame() {
     return () => socket.disconnect();
   }, []);
 
-  const send = useCallback(async (event, payload) => {
+  const send = useCallback(async (event, payload, timeoutMs = 8000) => {
     let reply;
     try {
-      reply = await socketRef.current.timeout(8000).emitWithAck(event, payload);
+      reply = await socketRef.current.timeout(timeoutMs).emitWithAck(event, payload);
     } catch {
       throw new Error('The server did not respond. Check your connection and try again.');
     }
@@ -67,8 +67,8 @@ export function useGame() {
   }, []);
 
   const enter = useCallback(
-    async (event, payload) => {
-      const { code, token } = await send(event, payload);
+    async (event, payload, timeoutMs) => {
+      const { code, token } = await send(event, payload, timeoutMs);
       saveSession({ code, token });
     },
     [send],
