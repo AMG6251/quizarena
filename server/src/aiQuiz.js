@@ -91,7 +91,9 @@ export class QuizGenerator {
         { headers: { 'anthropic-beta': 'server-side-fallback-2026-07-01' } },
       );
     } catch (error) {
-      if (error instanceof Anthropic.AuthenticationError) {
+      if (error instanceof Anthropic.APIConnectionError) {
+        console.error(`AI quiz: could not connect to ${this.client.baseURL}. If ANTHROPIC_BASE_URL is set, check that the service it names is running.`);
+      } else if (error instanceof Anthropic.AuthenticationError) {
         console.error('AI quiz: the API key was rejected.');
       } else if (error instanceof Anthropic.RateLimitError) {
         console.error('AI quiz: rate limited by the API.');
