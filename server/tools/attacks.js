@@ -29,7 +29,7 @@ const fakeAiClient = {
 
 async function withServer(run) {
   const log = new MemoryEventLog();
-  const app = createApp({ log, questionMs: 60000, quizGenerator: new QuizGenerator({ client: fakeAiClient }) });
+  const app = createApp({ log, questionMs: 60000, quizGenerator: new QuizGenerator({ client: fakeAiClient, mode: 'structured' }) });
   await new Promise((resolve) => app.httpServer.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${app.httpServer.address().port}`;
   const sockets = [];

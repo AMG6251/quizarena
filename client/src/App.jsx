@@ -159,6 +159,7 @@ function Host({ state, send, run, alert, leave }) {
     return (
       <main className="stage">
         <p className="quiz-title">{state.quizTitle}</p>
+        <WrittenBy state={state} />
         <div className="lobby-code">
           <span>Game code</span>
           <strong>{state.code}</strong>
@@ -227,6 +228,7 @@ function Player({ state, send, run, alert, leave }) {
     return (
       <main className="player-wait">
         <p className="quiz-title">{state.quizTitle}</p>
+        <WrittenBy state={state} />
         <h1>You’re in, {me.name}</h1>
         <p className="waiting">The host will start the game soon.</p>
       </main>
@@ -284,6 +286,13 @@ function Player({ state, send, run, alert, leave }) {
       )}
     </main>
   );
+}
+
+// AI-written quizzes say so, and name the model, because an answer key written by
+// AI can occasionally be wrong.
+function WrittenBy({ state }) {
+  if (!state.quizWrittenBy) return null;
+  return <p className="written-by">Questions written by AI ({state.quizWrittenBy}). Answers may occasionally be wrong.</p>;
 }
 
 function Progress({ state, score }) {

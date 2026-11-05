@@ -22,6 +22,7 @@ Not part of this project: public deployment and recommender demos. Everything ru
 - Socket.IO for live connections.
 - Games start from a saved question bank, so the core doesn't depend on a paid AI service.
 - AI quizzes (added Nov 5, 2026) are optional and only appear when `ANTHROPIC_API_KEY` is set. The generated quiz is stored in the `created` event so it survives a server crash. Uses Claude Opus 5.5 with structured output, and a fallback model if a safety check declines a topic. The AI quiz request has a per-host cooldown and a daily cap, because each call costs money. Look at this again in the Stage 3 audit.
+- AI quizzes also run for free through an AI router (Nov 5, 2026): with `ANTHROPIC_BASE_URL` set, the server asks for JSON in words and checks it, and `AI_MODEL` picks the router's model. Every quiz shows which model wrote it.
 - Stage 2 event log: Redis Streams rather than a custom-built log.
 - Stage 3: requests are checked before they're written to the log, limits per address are set at the load balancer, and every protection writes a `{"log":"security"...}` JSON line that Stage 4 will read.
 - Stage 4 and 5 (Security Sentinel) live in a separate repo, `security-sentinel` at `F:\SecuritySentinel`. Fixes to QuizArena that it uncovers are made here.

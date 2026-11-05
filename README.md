@@ -18,7 +18,16 @@ Open http://localhost:3000 in one window and create a game. Open a private windo
 
 ### AI quizzes (optional)
 
-If the `ANTHROPIC_API_KEY` environment variable is set, hosts can also choose "Any topic, written by AI", type a topic, and Claude writes an 8-question quiz. Without a key, that option is hidden and the saved quizzes work as normal. Each quiz costs a few cents. The server allows one per host every 15 seconds and 50 a day (change it with `AI_DAILY_LIMIT`).
+If the `ANTHROPIC_API_KEY` environment variable is set, hosts can also choose "Any topic, written by AI", type a topic, and Claude writes an 8-question quiz. Without a key, that option is hidden and the saved quizzes work as normal. The server allows one per host every 15 seconds and 50 a day (change it with `AI_DAILY_LIMIT`).
+
+It works two ways:
+
+- **Straight to Anthropic** (the default): the model is Claude Opus 5.5, and each quiz costs a few cents.
+- **Through an AI router**, such as OmniRoute or LiteLLM, which can be free: set `ANTHROPIC_BASE_URL` to the router (for example `http://localhost:4000`) and `AI_MODEL` to one of its models (for example `antigravity/claude-opus-4-6-thinking`). Routers don't always support structured output, so the server asks for the quiz as JSON in words, checks it against the same shape and question checks, and asks once more if it doesn't fit.
+
+Routers can hand a request to a different model than the one named, so every AI quiz records which model actually wrote it. The lobby shows "Questions written by AI (model name). Answers may occasionally be wrong." to the host and every player.
+
+On November 5, 2026, an 8-question quiz on "the solar system" was written for free through OmniRoute by Claude Opus 4.6 in about 30 seconds. All 8 answers were checked by hand and were correct, and the correct answers were spread across positions A to D.
 
 ### Security settings
 

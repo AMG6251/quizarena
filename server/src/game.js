@@ -182,6 +182,7 @@ export class Game {
     const view = {
       code: this.code,
       quizTitle: this.quiz.title,
+      quizWrittenBy: this.quiz.generated ? this.quiz.aiModel ?? 'AI' : null,
       phase: this.phase,
       questionNumber: this.questionNumber,
       totalQuestions: this.quiz.questions.length,

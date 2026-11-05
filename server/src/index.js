@@ -12,8 +12,10 @@ const redisUrl = process.env.REDIS_URL;
 const log = redisUrl ? await new RedisEventLog(redisUrl).connect() : new MemoryEventLog();
 
 // AI quizzes are optional. Without a key, hosts choose from the saved quizzes.
+// With ANTHROPIC_BASE_URL set, requests go to that AI router (such as OmniRoute)
+// and AI_MODEL picks the model there, for example antigravity/claude-opus-4-6-thinking.
 const quizGenerator = process.env.ANTHROPIC_API_KEY
-  ? new QuizGenerator({ dailyLimit: Number(process.env.AI_DAILY_LIMIT) || 50 })
+  ? new QuizGenerator({ dailyLimit: Number(process.env.AI_DAILY_LIMIT) || 50, model: process.env.AI_MODEL || undefined })
   : null;
 
 const security = {
@@ -29,7 +31,8 @@ const { httpServer } = createApp({ log, questionMs, serverId: process.env.SERVER
 const listener = behindBalancer ? acceptProxyProtocol(httpServer) : httpServer;
 listener.listen(port, () => {
   const mode = redisUrl ? 'shared event log' : 'single server, games kept in memory';
-  const ai = quizGenerator ? 'AI quizzes on' : 'AI quizzes off (no ANTHROPIC_API_KEY)';
+  const via = process.env.ANTHROPIC_BASE_URL ? ` through ${process.env.ANTHROPIC_BASE_URL}` : '';
+  const ai = quizGenerator ? `AI quizzes on with ${quizGenerator.model}${via}` : 'AI quizzes off (no ANTHROPIC_API_KEY)';
   const proxy = behindBalancer ? ', real client addresses from the balancer' : '';
   console.log(`QuizArena is running at http://localhost:${port} (${mode}, ${ai}${proxy})`);
 });
