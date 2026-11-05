@@ -20,6 +20,10 @@ Open http://localhost:3000 in one window and create a game. Open a private windo
 
 If the `ANTHROPIC_API_KEY` environment variable is set, hosts can also choose "Any topic, written by AI", type a topic, and Claude writes an 8-question quiz. Without a key, that option is hidden and the saved quizzes work as normal. Each quiz costs a few cents. The server allows one per host every 15 seconds and 50 a day (change it with `AI_DAILY_LIMIT`).
 
+### Security settings
+
+Each server allows 20 open connections and 120 new connections a minute from one address. Raise the first with `MAX_CONNECTIONS_PER_IP` if many players share one network, or set it to `0` to turn both limits off. Browsers may only connect from a page on the same site. Add other sites with `ALLOWED_ORIGINS`, separated by commas (the development server on port 5173 is allowed by default). When a protection is triggered, the server writes a line of JSON starting with `{"log":"security"` to its output.
+
 To work on the code, run `npm run dev:server` and `npm run dev:client` in two terminals, then open http://localhost:5173.
 
 Run the tests with `npm test`.
@@ -65,6 +69,10 @@ npm run test:load -- --players=500 --servers=2
 | `server/src/quizzes.js` | The saved questions. |
 | `server/src/aiQuiz.js` | Optional AI quizzes: asks Claude for a quiz, checks every question, shuffles the choices and limits how often it's used. |
 | `server/test/aiQuiz.test.js` | Tests AI quizzes with a fake AI client, so no key or money is needed. |
+| `server/src/security.js` | Rate limits, the allowed-origin check, security headers and security event logging. |
+| `server/tools/attacks.js` | The Stage 3 attacks. Run `node server/tools/attacks.js` to see what each one achieves. |
+| `server/test/security.test.js` | Checks every fix from the security audit. |
+| `docs/security-audit.md` | The security audit: what was attacked, what got through, and how it was fixed. |
 | `server/test/game.test.js` | Tests the rules alone. |
 | `server/test/live.test.js` | Tests real connections to a running server. |
 | `server/test/cluster.test.js` | Tests two servers sharing Redis. Skipped unless `REDIS_URL` is set. |
@@ -78,6 +86,8 @@ npm run test:load -- --players=500 --servers=2
 - **The server decides everything.** The browser's clock and score are never trusted, so a player can't simply claim more time or points. All timing comes from the log's single clock.
 - **The correct answer stays on the server until the question closes.** Players can't find it by reading network traffic. A test checks this.
 - **AI output is treated as untrusted input.** Claude must return a fixed JSON shape, and the server still checks every question (4 different choices, one valid answer, length limits) and drops bad ones. The whole quiz is saved in the game's first event, so any server can rebuild the game after a crash.
+- **Requests are checked before they reach the log.** The log is the source of truth, but a request that can never count, such as a second answer, is refused before it's written, so nobody can fill the log every server has to replay. The game still checks everything again when the event comes back. See `docs/security-audit.md`.
+- **Limits are set at the edge of the system.** Behind the load balancer every connection reaches a server from the balancer's address, so limits per address are set at the balancer, and the servers set limits per connection.
 - **Each person gets their own view of the game.** A player's secret reconnection token never reaches anyone else.
 
 See `NOTES.md` for progress, known limits and next steps.

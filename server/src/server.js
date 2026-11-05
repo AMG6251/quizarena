@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Server } from 'socket.io';
 import { LogUnavailableError } from './eventLog.js';
-import { Game, GameError, validateName } from './game.js';
+import { Game, GameError } from './game.js';
 import { findQuiz, listQuizzes } from './quizzes.js';
+import { RateLimiter, originAllowed, securityEvent, securityHeaders } from './security.js';
 
 // Connects browsers to games. A server never changes a game directly. It writes
 // each action to the event log, then applies events as it reads them back. Every
@@ -18,11 +19,60 @@ const COMMAND_TIMEOUT_MS = 5000;
 const BROADCAST_INTERVAL_MS = 100;
 const IDLE_ROOM_MS = 2 * 60 * 60 * 1000;
 const CLOSE_JITTER_MS = 40;
+const MAX_MESSAGE_BYTES = 16 * 1024; // The largest real message is a name or topic, well under 1 KB.
+const MAX_FAILED_LOOKUPS = 10; // Wrong game codes allowed per connection before it's closed.
 
-export function createApp({ log, questionMs = 20000, serverId = randomUUID().slice(0, 8), quizGenerator = null }) {
+// Limits added in the Stage 3 audit. Each one is far above what a real player does.
+const DEFAULT_SECURITY = {
+  maxConnectionsPerIp: 20, // 0 turns it off. Behind the balancer every connection shares its address, so it limits instead.
+  extraOrigins: [], // Other sites allowed to connect, for example a dev server on another port.
+};
+
+export function createApp({
+  log,
+  questionMs = 20000,
+  serverId = randomUUID().slice(0, 8),
+  quizGenerator = null,
+  security: securityOptions = {},
+}) {
+  const security = { ...DEFAULT_SECURITY, ...securityOptions };
   const app = express();
+  app.disable('x-powered-by');
+  app.use(securityHeaders);
   const httpServer = createServer(app);
-  const io = new Server(httpServer);
+  const connectionsByIp = new Map();
+  const newConnectionLimiter = new RateLimiter({ limit: 120, windowMs: 60000 }); // Per address.
+  const reportLimiter = new RateLimiter({ limit: 1, windowMs: 60000 }); // One log line per address a minute.
+  const io = new Server(httpServer, {
+    maxHttpBufferSize: MAX_MESSAGE_BYTES,
+    allowRequest: (req, callback) => {
+      const ip = req.socket.remoteAddress;
+      if (!originAllowed(req.headers.origin, req.headers.host, security.extraOrigins)) {
+        securityEvent('origin_blocked', { serverId, ip, origin: String(req.headers.origin).slice(0, 200) });
+        return callback('Origin not allowed', false);
+      }
+      if (security.maxConnectionsPerIp && (connectionsByIp.get(ip) ?? 0) >= security.maxConnectionsPerIp) {
+        securityEvent('too_many_connections', { serverId, ip });
+        return callback('Too many connections', false);
+      }
+      // Without this, closing a connection and opening a new one would reset every per-connection limit.
+      if (security.maxConnectionsPerIp && !newConnectionLimiter.take(ip)) {
+        if (reportLimiter.take(ip)) securityEvent('connecting_too_fast', { serverId, ip });
+        return callback('Connecting too fast', false);
+      }
+      callback(null, true);
+    },
+  });
+  // Per connection: 20 actions at once, then 10 a second. Joining and hosting have
+  // tighter limits of their own.
+  const actionLimiter = new RateLimiter({ limit: 20, windowMs: 2000 });
+  const joinLimiter = new RateLimiter({ limit: 5, windowMs: 60000 });
+  const hostLimiter = new RateLimiter({ limit: 3, windowMs: 60000 });
+  const limiterSweep = setInterval(
+    () => [actionLimiter, joinLimiter, hostLimiter, newConnectionLimiter].forEach((l) => l.sweep()),
+    60000,
+  );
+  limiterSweep.unref();
   const rooms = new Map(); // code -> this server's copy of the game
   const loading = new Map(); // code -> a load in progress, so it only runs once
   const pending = new Map(); // command id -> a request waiting for its event to come back
@@ -111,14 +161,14 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
   // a server recovers a game after another server crashes.
   async function getRoom(rawCode) {
     const code = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
-    if (!code) throw new GameError('No game found with that code. Check it and try again.');
+    if (!/^[A-Z0-9]{6}$/.test(code)) throw notFound();
     if (rooms.has(code)) return rooms.get(code);
     if (!loading.has(code)) {
       loading.set(
         code,
         (async () => {
           const entries = await log.load(code);
-          if (entries.length === 0) throw new GameError('No game found with that code. Check it and try again.');
+          if (entries.length === 0) throw notFound();
           // Without its first event a game can't be rebuilt. This happens if Redis
           // restarts without its saved data while a game is being played.
           if (entries[0].event.type !== 'created') throw new GameError('This game’s saved data was lost, so it can’t be rejoined.');
@@ -131,6 +181,12 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
       );
     }
     return loading.get(code);
+  }
+
+  function notFound(message = 'No game found with that code. Check it and try again.') {
+    const error = new GameError(message);
+    error.notFound = true; // Counts towards closing a connection that keeps guessing.
+    return error;
   }
 
   function handleReplay(room, entries) {
@@ -262,14 +318,26 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
 
   // Every event replies { ok: true, ... } or { ok: false, error }. Only messages
   // written for users are sent back; unexpected errors stay in the server log.
-  function on(socket, event, handler) {
+  function on(socket, event, handler, extraLimiter) {
     socket.on(event, async (payload, ack) => {
       const reply = typeof ack === 'function' ? ack : () => {};
+      if (!actionLimiter.take(socket.id) || (extraLimiter && !extraLimiter.take(socket.id))) {
+        // Counters live on the socket, not socket.data, which is replaced on joining a game.
+        socket.refusals = (socket.refusals ?? 0) + 1;
+        // Report the first refusal and then every 50th, so a flood can't flood the log too.
+        if (socket.refusals % 50 === 1) {
+          securityEvent('rate_limited', { serverId, ip: socket.handshake.address, socketId: socket.id, event, refusals: socket.refusals });
+        }
+        return reply({ ok: false, error: 'Too many requests. Slow down and try again in a moment.' });
+      }
       try {
         const input = payload && typeof payload === 'object' ? payload : {};
         reply({ ok: true, ...(await handler(input)) });
       } catch (error) {
-        if (error instanceof GameError) return reply({ ok: false, error: error.message });
+        if (error instanceof GameError) {
+          if (error.notFound) noteFailedLookup(socket);
+          return reply({ ok: false, error: error.message });
+        }
         if (error instanceof LogUnavailableError) {
           return reply({ ok: false, error: 'The game service is unavailable right now. Try again in a moment.' });
         }
@@ -279,34 +347,73 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
     });
   }
 
+  // Someone typing a code wrong a few times is normal. Many wrong codes from one
+  // connection means guessing, so the connection is closed.
+  function noteFailedLookup(socket) {
+    socket.failedLookups = (socket.failedLookups ?? 0) + 1;
+    if (socket.failedLookups === MAX_FAILED_LOOKUPS) {
+      securityEvent('code_guessing', { serverId, ip: socket.handshake.address, socketId: socket.id, failedLookups: MAX_FAILED_LOOKUPS });
+      setTimeout(() => socket.disconnect(true), 0);
+    }
+  }
+
+  // Every check below runs before anything is written to the event log. The game
+  // applies the same rules again when the event comes back, but a request that is
+  // obviously invalid never takes up space in the log that every server replays.
   io.on('connection', (socket) => {
-    on(socket, 'host:create', async ({ quizId, topic }) => {
-      let quiz;
-      if (topic !== undefined) {
-        if (!quizGenerator) throw new GameError('AI quizzes are turned off on this server. Choose a saved quiz.');
-        quiz = await quizGenerator.generate(topic, socket.id);
-      } else {
-        quiz = findQuiz(quizId);
-        if (!quiz) throw new GameError('Choose a quiz to host.');
-      }
-      const code = await newCode();
-      const hostToken = randomUUID();
-      const created = { type: 'created', code, hostToken, questionMs };
-      await log.append(code, quiz.generated ? { ...created, quiz } : { ...created, quizId: quiz.id });
-      const room = await getRoom(code);
-      attach(socket, room, 'host');
-      return { code, token: hostToken, role: 'host' };
+    const ip = socket.handshake.address;
+    connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
+    // Checked again here, because many connections opened at the same moment can
+    // all pass the check in allowRequest before any of them is counted.
+    if (security.maxConnectionsPerIp && connectionsByIp.get(ip) > security.maxConnectionsPerIp) {
+      securityEvent('too_many_connections', { serverId, ip });
+      socket.disconnect(true);
+    }
+    socket.on('disconnect', () => {
+      const left = (connectionsByIp.get(ip) ?? 1) - 1;
+      if (left > 0) connectionsByIp.set(ip, left);
+      else connectionsByIp.delete(ip);
+      [actionLimiter, joinLimiter, hostLimiter].forEach((limiter) => limiter.forget(socket.id));
     });
 
-    on(socket, 'player:join', async ({ code, name }) => {
-      const room = await getRoom(code);
-      const cleanName = validateName(name);
-      const id = randomUUID();
-      const token = randomUUID();
-      await submit(room, { type: 'joined', id, token, name: cleanName });
-      attach(socket, room, 'player', id);
-      return { code: room.game.code, token, role: 'player' };
-    });
+    on(
+      socket,
+      'host:create',
+      async ({ quizId, topic }) => {
+        let quiz;
+        if (topic !== undefined) {
+          if (!quizGenerator) throw new GameError('AI quizzes are turned off on this server. Choose a saved quiz.');
+          // Keyed by address, so reconnecting doesn't reset the AI cooldown.
+          quiz = await quizGenerator.generate(topic, ip);
+        } else {
+          quiz = findQuiz(quizId);
+          if (!quiz) throw new GameError('Choose a quiz to host.');
+        }
+        const code = await newCode();
+        const hostToken = randomUUID();
+        const created = { type: 'created', code, hostToken, questionMs };
+        await log.append(code, quiz.generated ? { ...created, quiz } : { ...created, quizId: quiz.id });
+        const room = await getRoom(code);
+        attach(socket, room, 'host');
+        return { code, token: hostToken, role: 'host' };
+      },
+      hostLimiter,
+    );
+
+    on(
+      socket,
+      'player:join',
+      async ({ code, name }) => {
+        const room = await getRoom(code);
+        const cleanName = room.game.checkJoin(name);
+        const id = randomUUID();
+        const token = randomUUID();
+        await submit(room, { type: 'joined', id, token, name: cleanName });
+        attach(socket, room, 'player', id);
+        return { code: room.game.code, token, role: 'player' };
+      },
+      joinLimiter,
+    );
 
     // Puts a returning browser back in its game, on whichever server it reached.
     on(socket, 'session:resume', async ({ code, token }) => {
@@ -315,26 +422,35 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
         attach(socket, room, 'host');
       } else {
         const player = typeof token === 'string' ? room.game.findPlayerByToken(token) : undefined;
-        if (!player) throw new GameError('This session has ended.');
+        if (!player) throw notFound('This session has ended.');
         attach(socket, room, 'player', player.id);
       }
       return { role: socket.data.role };
     });
 
     on(socket, 'host:start', async () => {
-      await submit(requireHost(socket), { type: 'started' });
+      const room = requireHost(socket);
+      if (room.game.phase !== 'lobby') throw new GameError('This game has already started.');
+      if (room.game.players.size === 0) throw new GameError('Wait for at least one player to join.');
+      await submit(room, { type: 'started' });
       return {};
     });
 
     on(socket, 'host:next', async ({ fromQuestion }) => {
       const room = requireHost(socket);
-      await submit(room, { type: 'advanced', fromQuestion: fromQuestion ?? room.game.questionNumber });
+      const from = fromQuestion ?? room.game.questionNumber;
+      if (!Number.isInteger(from)) throw new GameError('This game has already moved on.');
+      if (room.game.phase !== 'reveal') throw new GameError('Wait for this question to close first.');
+      await submit(room, { type: 'advanced', fromQuestion: from });
       return {};
     });
 
     on(socket, 'player:answer', async ({ choice }) => {
       if (socket.data.role !== 'player') throw new GameError('Join the game to answer.');
-      await submit(currentRoom(socket), { type: 'answered', playerId: socket.data.playerId, choice });
+      const room = currentRoom(socket);
+      // Timing isn't checked here: the log's clock decides that when the answer comes back.
+      room.game.checkAnswer(socket.data.playerId, choice, room.game.openedAt);
+      await submit(room, { type: 'answered', playerId: socket.data.playerId, choice });
       return {};
     });
 
@@ -357,6 +473,7 @@ export function createApp({ log, questionMs = 20000, serverId = randomUUID().sli
     httpServer,
     async close() {
       clearInterval(cleanup);
+      clearInterval(limiterSweep);
       for (const room of rooms.values()) {
         clearTimeout(room.timer);
         clearTimeout(room.flushTimer);

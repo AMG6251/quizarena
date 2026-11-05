@@ -12,7 +12,7 @@ Not part of this project: public deployment and recommender demos. Everything ru
 | --- | --- | --- |
 | 1. Core game | Rooms, live scoring and a leaderboard | Done. Tests pass and a full game was played on a Windows computer (Nov 5, 2026). |
 | 2. Scale and recovery | Several servers, an event log, a load balancer, load and crash tests | Done. Tested on Linux and on a Windows computer with Docker, including a real browser game surviving a server crash (Nov 5, 2026). Results in `docs/results.md`. |
-| 3. Security audit | Attack the app, fix what's found, write a short report | Not started |
+| 3. Security audit | Attack the app, fix what's found, write a short report | Done (Nov 5, 2026). 10 problems found and fixed, each measured before and after. Report in `docs/security-audit.md`, attacks in `server/tools/attacks.js`. |
 | 4. Detection rules | About five rules that catch those attacks in the logs | Not started |
 | 5. AI alert explanations | Summary, severity and suggested fix for each alert | Not started |
 
@@ -23,15 +23,19 @@ Not part of this project: public deployment and recommender demos. Everything ru
 - Games start from a saved question bank, so the core doesn't depend on a paid AI service.
 - AI quizzes (added Nov 5, 2026) are optional and only appear when `ANTHROPIC_API_KEY` is set. The generated quiz is stored in the `created` event so it survives a server crash. Uses Claude Opus 5.5 with structured output, and a fallback model if a safety check declines a topic. The AI quiz request has a per-host cooldown and a daily cap, because each call costs money. Look at this again in the Stage 3 audit.
 - Stage 2 event log: Redis Streams rather than a custom-built log.
+- Stage 3: requests are checked before they're written to the log, limits per address are set at the load balancer, and every protection writes a `{"log":"security"...}` JSON line that Stage 4 will read.
+- Stage 4 and 5 (Security Sentinel): repo decision still open, either a separate `security-sentinel` repo or a `sentinel/` folder here.
 - The project lives on the F drive at `F:\QuizArena`.
 
 ## Known limits
 
-These are real and not solved. See `docs/results.md` for the evidence.
+These are real and not solved. See `docs/results.md` and `docs/security-audit.md` for the evidence.
 
 - Redis is a single point of failure. While it's down, no game can move forward.
 - Answers sent while Redis is down aren't queued, and a long outage can use up a question's time.
 - Every server processes every event, so more servers didn't speed up answers in my tests on one machine, on 2 cores or on 6.
 - It has only been tested on one computer, with no real network between the parts.
 - The Redis outage test has only been run on Linux.
-- It has not had a security audit. For example, nothing limits how often someone can try game codes.
+- Redis has no password. Anything on this computer can read every game, including answers and tokens.
+- In the local Docker setup every player appears to come from one address, so the balancer's connection limit applies to all of them together.
+- The AI quiz daily limit is counted per server, so three servers allow three times as many.

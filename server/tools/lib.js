@@ -9,7 +9,9 @@ const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 export async function startServer({ port, redisUrl, questionMs }) {
   const child = spawn(process.execPath, ['src/index.js'], {
     cwd: serverDir,
-    env: { ...process.env, PORT: String(port), REDIS_URL: redisUrl, QUESTION_MS: String(questionMs), SERVER_ID: `s${port}` },
+    // The load tools open thousands of connections from one address, so the
+    // per-address limit is turned off for these test servers.
+    env: { ...process.env, PORT: String(port), REDIS_URL: redisUrl, QUESTION_MS: String(questionMs), SERVER_ID: `s${port}`, MAX_CONNECTIONS_PER_IP: '0' },
     stdio: ['ignore', 'ignore', 'inherit'],
   });
   // Never leave a server running if the experiment stops early.

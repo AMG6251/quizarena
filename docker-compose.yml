@@ -10,11 +10,14 @@ services:
     volumes:
       - redis-data:/data
 
+  # Every connection reaches the servers from the balancer's address, so the
+  # balancer limits connections per address and the servers don't.
   server1: &server
     build: .
     environment:
       REDIS_URL: redis://redis:6379
       SERVER_ID: server1
+      MAX_CONNECTIONS_PER_IP: "0"
     depends_on:
       - redis
 
@@ -23,12 +26,14 @@ services:
     environment:
       REDIS_URL: redis://redis:6379
       SERVER_ID: server2
+      MAX_CONNECTIONS_PER_IP: "0"
 
   server3:
     <<: *server
     environment:
       REDIS_URL: redis://redis:6379
       SERVER_ID: server3
+      MAX_CONNECTIONS_PER_IP: "0"
 
   balancer:
     build: .

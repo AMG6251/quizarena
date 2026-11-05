@@ -11,8 +11,19 @@ const LOBBY_NAMES_SHOWN = 60;
 const BASE_POINTS = 500;
 const SPEED_POINTS = 500;
 
+// Removes invisible characters (zero-width spaces, direction marks, control
+// characters), so two names can't look the same while counting as different.
+export function cleanName(rawName) {
+  if (typeof rawName !== 'string') return '';
+  return rawName
+    .normalize('NFKC')
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function validateName(rawName) {
-  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  const name = cleanName(rawName);
   if (!name) throw new GameError('Enter a name to join.');
   if (name.length > MAX_NAME_LENGTH) {
     throw new GameError(`Use a name of ${MAX_NAME_LENGTH} characters or fewer.`);
@@ -83,18 +94,33 @@ export class Game {
     this.answeredThisQuestion = 0;
   }
 
-  submitAnswer(playerId, choice, at) {
+  // Throws if an answer can't count. Servers call this before writing an answer
+  // to the log, so rejected answers never take up space there.
+  checkAnswer(playerId, choice, at) {
     const player = this.players.get(playerId);
     if (!player) throw new GameError('You are not part of this game.');
     if (this.phase !== 'question') throw new GameError('This question is closed.');
     const elapsed = Math.max(0, at - this.openedAt);
     if (elapsed > this.questionMs) throw new GameError('Time is up for this question.');
     if (player.answers.has(this.questionIndex)) throw new GameError('You already answered this question.');
-    const { choices, correctIndex } = this.currentQuestion;
-    if (!Number.isInteger(choice) || choice < 0 || choice >= choices.length) {
+    if (!Number.isInteger(choice) || choice < 0 || choice >= this.currentQuestion.choices.length) {
       throw new GameError('Choose one of the answers shown.');
     }
+    return { player, elapsed };
+  }
 
+  // Throws if this name can't join now. Checked before writing to the log.
+  checkJoin(rawName) {
+    if (this.phase !== 'lobby') throw new GameError('This game has already started.');
+    if (this.players.size >= this.maxPlayers) throw new GameError('This game is full.');
+    const name = validateName(rawName);
+    if (this.takenNames.has(name.toLowerCase())) throw new GameError('That name is taken in this game. Choose another.');
+    return name;
+  }
+
+  submitAnswer(playerId, choice, at) {
+    const { player, elapsed } = this.checkAnswer(playerId, choice, at);
+    const { correctIndex } = this.currentQuestion;
     const correct = choice === correctIndex;
     const speed = 1 - elapsed / this.questionMs;
     const points = correct ? BASE_POINTS + Math.round(SPEED_POINTS * speed) : 0;
