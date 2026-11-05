@@ -25,10 +25,8 @@ Not part of this project: public deployment and recommender demos. Everything ru
 - AI quizzes also run for free through an AI router (Nov 5, 2026): with `ANTHROPIC_BASE_URL` set, the server asks for JSON in words and checks it, and `AI_MODEL` picks the router's model. Every quiz shows which model wrote it.
 - Stage 2 event log: Redis Streams rather than a custom-built log.
 - Stage 3: requests are checked before they're written to the log, limits per address are set at the load balancer, and every protection writes a `{"log":"security"...}` JSON line that Stage 4 will read.
-- Stage 4 and 5 (Security Sentinel) live in a separate repo, `security-sentinel` at `F:\SecuritySentinel`. Fixes to QuizArena that it uncovers are made here.
+- Stage 4 and 5 (Security Sentinel) live in a separate repo, `security-sentinel`. Fixes to QuizArena that it uncovers are made here.
 - Behind the balancer, servers learn real client addresses through the PROXY protocol (`TRUST_PROXY_PROTOCOL=1`), which is only safe because the servers' ports aren't published.
-- The project lives on the F drive at `F:\QuizArena`.
-
 ## Known limits
 
 These are real and not solved. See `docs/results.md` and `docs/security-audit.md` for the evidence.

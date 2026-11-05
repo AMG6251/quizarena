@@ -1,6 +1,6 @@
 # Security audit (Stage 3)
 
-Carried out on November 5, 2026, on a Windows computer, against QuizArena as it was after Stage 2 and the AI quiz feature (commit `d60199f`).
+Carried out on November 5, 2026, on a Windows computer, against QuizArena as it was after Stage 2 and the AI quiz feature.
 
 ## Scope and method
 
@@ -24,6 +24,10 @@ The fixes are covered by 12 tests in `server/test/security.test.js`, so they can
 | 8 | Any website could open a game connection | Low | Connection accepted, game created | Refused |
 | 9 | Invisible characters allowed look-alike and blank names | Low | "Asha" and "Asha" + zero-width space both joined, and a name made only of zero-width spaces was accepted | Both refused |
 | 10 | No security headers, and the server named its framework | Low | `X-Powered-By: Express`, none of the headers below | Banner removed, 4 headers added |
+| 11 | Security logs named the load balancer, not the attacker | Medium | Every server event named the balancer's address | The real client address, through the PROXY protocol |
+| 12 | Security logs hid or exaggerated floods | Medium | An 80-connection flood wrote no log line | All 31 refusals counted in 2 lines |
+
+Findings 11 and 12 were found later, while building the Stage 4 detection rules. See "Found while building Stage 4" below.
 
 Severity reflects a local quiz game with no accounts or money involved: "High" means one person could make the game unusable for everyone.
 
@@ -34,6 +38,29 @@ Severity reflects a local quiz game with no accounts or money involved: "High" m
 **What happened.** The server wrote every answer to the shared event log first, and the game rules rejected it only when the event came back. An answer that could never count, such as a second answer, a choice that doesn't exist, or 50 KB of text, still became a permanent entry. 200 such answers added 200 entries. With large answers that was 9.8 MB of log for one game. Every server must replay the whole log to rebuild a game after a crash, so this attack slows down recovery and fills Redis's memory.
 
 **Why it happened.** The design rule "servers never change a game directly, only through the log" was applied to *every* request, including ones that are obviously invalid.
+
+```mermaid
+sequenceDiagram
+    participant P as Attacker's connection
+    participant S as Game server
+    participant L as Event log (every server replays it)
+
+    rect rgb(255, 235, 235)
+    Note over P,L: Before: write first, check later
+    P->>S: answer "xxxx…" (50 KB, not a real choice)
+    S->>L: append it
+    L-->>S: event comes back
+    S->>S: game rejects it, but it stays in the log
+    end
+
+    rect rgb(230, 245, 230)
+    Note over P,L: After: check first
+    P->>S: answer "xxxx…"
+    S->>S: same checks as the game: refused
+    S-->>P: "Choose one of the answers shown."
+    Note over L: nothing written
+    end
+```
 
 **Fix.** Before writing to the log, the server now runs the same checks the game will run later: is this a player in this game, is the question open, have they already answered, is the choice a real one. Joining, starting and moving on are checked the same way. The game still checks everything again when the event comes back, so the log stays the single source of truth. Timing isn't checked early, because only the log's clock decides that.
 
@@ -115,6 +142,18 @@ Running the Stage 4 detection rules (the separate Security Sentinel project) on 
 ### 11. Alerts named the load balancer, not the attacker (Medium)
 
 The balancer only passes bytes along, so the game servers saw every connection as coming from the balancer's address (172.18.0.6). Every security event from a server named that address. The detection rules therefore blamed the balancer for code guessing, and one address couldn't be linked across the balancer's and the servers' logs. Per-address limits on the servers had to be turned off for the same reason.
+
+```mermaid
+flowchart LR
+    subgraph before["Before"]
+        direction LR
+        c1["Attacker<br/>203.0.113.7"] --> b1["Balancer<br/>172.18.0.6"] --> s1["Server logs<br/>ip: 172.18.0.6"]
+    end
+    subgraph after["After"]
+        direction LR
+        c2["Attacker<br/>203.0.113.7"] --> b2["Balancer"] -- "PROXY TCP4 203.0.113.7 …" --> s2["Server logs<br/>ip: 203.0.113.7"]
+    end
+```
 
 **Fix.** The balancer now uses the PROXY protocol: it starts each connection to a server with one line naming the real client, for example `PROXY TCP4 203.0.113.7 172.18.0.5 51234 3000`. A server reads that line only when `TRUST_PROXY_PROTOCOL=1` is set, and closes any connection that doesn't start with a valid one, because otherwise anyone could claim to be any address. That setting is safe in Docker because the servers have no published ports, so only the balancer can reach them. Servers now apply their own per-address limits in Docker as well, and every event from the balancer and the servers names the same client.
 
