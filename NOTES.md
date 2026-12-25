@@ -1,7 +1,5 @@
 # Project notes
 
-Read this first at the start of each session. Update it at the end.
-
 ## Goal
 
 Finish working code for QuizArena and Security Sentinel in a GitHub repo.
